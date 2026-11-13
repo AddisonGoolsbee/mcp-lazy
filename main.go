@@ -1,12 +1,33 @@
-// mcp-lazy wraps a stdio MCP server.
+// mcp-lazy answers an MCP client's initialize from a cache and starts the
+// real stdio server only when the client first needs it.
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"sync"
 )
+
+const protocolVersion = "2025-06-18"
+
+type cache struct {
+	Argv       []string        `json:"argv"`
+	Initialize json.RawMessage `json:"initialize"`
+}
+
+type message struct {
+	ID     json.RawMessage `json:"id,omitempty"`
+	Method string          `json:"method,omitempty"`
+	Params json.RawMessage `json:"params,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  json.RawMessage `json:"error,omitempty"`
+}
 
 func fatal(format string, a ...any) {
 	fmt.Fprintf(os.Stderr, "mcp-lazy: "+format+"\n", a...)
@@ -14,16 +35,205 @@ func fatal(format string, a ...any) {
 }
 
 func main() {
+	cachePath := flag.String("cache", "", "cache file")
 	flag.Parse()
 	argv := flag.Args()
-	if len(argv) == 0 {
-		fatal("usage: mcp-lazy -- <cmd> [args...]")
+	if *cachePath == "" || len(argv) == 0 {
+		fatal("usage: mcp-lazy --cache <file> -- <cmd> [args...]")
 	}
+	c, err := load(*cachePath)
+	if err != nil || !c.matches(argv) {
+		c, err = build(argv)
+		if err != nil {
+			fatal("building cache: %v", err)
+		}
+		if err := save(*cachePath, c); err != nil {
+			fatal("saving cache: %v", err)
+		}
+	}
+	serve(c)
+}
+
+func (c *cache) matches(argv []string) bool {
+	if len(c.Argv) != len(argv) {
+		return false
+	}
+	for i := range argv {
+		if c.Argv[i] != argv[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func load(path string) (*cache, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var c cache
+	return &c, json.Unmarshal(b, &c)
+}
+
+func save(path string, c *cache) error {
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}
+
+func build(argv []string) (*cache, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer cmd.Wait()
+	defer in.Close()
+	r := bufio.NewReader(out)
+	init, err := call(in, r, "initialize", map[string]any{
+		"protocolVersion": protocolVersion,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "mcp-lazy", "version": "1"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &cache{Argv: argv, Initialize: init}, nil
+}
+
+func call(w io.Writer, r *bufio.Reader, method string, params any) (json.RawMessage, error) {
+	id := "mcp-lazy-" + method
+	if err := write(w, map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
+		return nil, err
+	}
+	want, _ := json.Marshal(id)
+	for {
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", method, err)
+		}
+		var m message
+		if json.Unmarshal(line, &m) != nil || !bytes.Equal(m.ID, want) || m.Method != "" {
+			continue
+		}
+		if m.Error != nil {
+			return nil, fmt.Errorf("%s: %s", method, m.Error)
+		}
+		return m.Result, nil
+	}
+}
+
+func write(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(b, '\n'))
+	return err
+}
+
+type output struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (o *output) line(b []byte) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.w.Write(b)
+}
+
+func (o *output) reply(id json.RawMessage, result json.RawMessage) {
+	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
+	o.line(append(b, '\n'))
+}
+
+func serve(c *cache) {
+	out := &output{w: os.Stdout}
+	in := bufio.NewReader(os.Stdin)
+	var initMsg map[string]any
+	for {
+		line, err := in.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			var m message
+			if json.Unmarshal(line, &m) != nil {
+				fatal("unparseable message: %s", line)
+			}
+			switch {
+			case m.Method == "initialize":
+				json.Unmarshal(line, &initMsg)
+				out.reply(m.ID, c.Initialize)
+			case m.ID == nil:
+			default:
+				if initMsg == nil {
+					fatal("%q arrived before initialize", m.Method)
+				}
+				proxy(c, out, in, initMsg, line)
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func proxy(c *cache, out *output, in *bufio.Reader, initMsg map[string]any, first []byte) {
+	cmd := exec.Command(c.Argv[0], c.Argv[1:]...)
+	cmd.Stderr = os.Stderr
+	cin, err := cmd.StdinPipe()
+	if err != nil {
 		fatal("%v", err)
 	}
+	cout, err := cmd.StdoutPipe()
+	if err != nil {
+		fatal("%v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		fatal("starting server: %v", err)
+	}
+	r := bufio.NewReader(cout)
+	params, _ := initMsg["params"].(map[string]any)
+	params["protocolVersion"] = protocolVersion
+	if _, err := call(cin, r, "initialize", params); err != nil {
+		fatal("server handshake: %v", err)
+	}
+	if err := write(cin, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
+		fatal("%v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		for {
+			line, err := r.ReadBytes('\n')
+			if len(line) > 0 {
+				out.line(line)
+			}
+			if err != nil {
+				close(done)
+				return
+			}
+		}
+	}()
+	if !bytes.HasSuffix(first, []byte("\n")) {
+		first = append(first, '\n')
+	}
+	if _, err := cin.Write(first); err != nil {
+		fatal("%v", err)
+	}
+	go func() {
+		io.Copy(cin, in)
+		cin.Close()
+	}()
+	<-done
+	cmd.Wait()
 }
