@@ -1,5 +1,5 @@
-// mcp-lazy answers an MCP client's initialize from a cache and starts the
-// real stdio server only when the client first needs it.
+// mcp-lazy answers an MCP client's initialize and tools/list from a cache and
+// starts the real stdio server only when the client first needs it.
 package main
 
 import (
@@ -19,6 +19,7 @@ const protocolVersion = "2025-06-18"
 type cache struct {
 	Argv       []string        `json:"argv"`
 	Initialize json.RawMessage `json:"initialize"`
+	Tools      json.RawMessage `json:"tools"`
 }
 
 type message struct {
@@ -108,7 +109,14 @@ func build(argv []string) (*cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cache{Argv: argv, Initialize: init}, nil
+	if err := write(in, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
+		return nil, err
+	}
+	tools, err := call(in, r, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	return &cache{Argv: argv, Initialize: init, Tools: tools}, nil
 }
 
 func call(w io.Writer, r *bufio.Reader, method string, params any) (json.RawMessage, error) {
@@ -173,6 +181,10 @@ func serve(c *cache) {
 			case m.Method == "initialize":
 				json.Unmarshal(line, &initMsg)
 				out.reply(m.ID, c.Initialize)
+			case m.Method == "tools/list":
+				out.reply(m.ID, c.Tools)
+			case m.Method == "ping":
+				out.reply(m.ID, json.RawMessage(`{}`))
 			case m.ID == nil:
 			default:
 				if initMsg == nil {
