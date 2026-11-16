@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 )
 
@@ -18,6 +19,9 @@ const protocolVersion = "2025-06-18"
 
 type cache struct {
 	Argv       []string        `json:"argv"`
+	Exe        string          `json:"exe"`
+	ExeMtime   int64           `json:"exe_mtime"`
+	ExeSize    int64           `json:"exe_size"`
 	Initialize json.RawMessage `json:"initialize"`
 	Tools      json.RawMessage `json:"tools"`
 }
@@ -42,9 +46,13 @@ func main() {
 	if *cachePath == "" || len(argv) == 0 {
 		fatal("usage: mcp-lazy --cache <file> -- <cmd> [args...]")
 	}
+	exe, mtime, size, err := identify(argv[0])
+	if err != nil {
+		fatal("%v", err)
+	}
 	c, err := load(*cachePath)
-	if err != nil || !c.matches(argv) {
-		c, err = build(argv)
+	if err != nil || !c.matches(argv, exe, mtime, size) {
+		c, err = build(argv, exe, mtime, size)
 		if err != nil {
 			fatal("building cache: %v", err)
 		}
@@ -55,8 +63,24 @@ func main() {
 	serve(c)
 }
 
-func (c *cache) matches(argv []string) bool {
-	if len(c.Argv) != len(argv) {
+func identify(name string) (string, int64, int64, error) {
+	p, err := exec.LookPath(name)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	p, err = filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	st, err := os.Stat(p)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return p, st.ModTime().UnixNano(), st.Size(), nil
+}
+
+func (c *cache) matches(argv []string, exe string, mtime, size int64) bool {
+	if len(c.Argv) != len(argv) || c.Exe != exe || c.ExeMtime != mtime || c.ExeSize != size {
 		return false
 	}
 	for i := range argv {
@@ -84,7 +108,7 @@ func save(path string, c *cache) error {
 	return os.WriteFile(path, b, 0o644)
 }
 
-func build(argv []string) (*cache, error) {
+func build(argv []string, exe string, mtime, size int64) (*cache, error) {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
@@ -116,7 +140,7 @@ func build(argv []string) (*cache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &cache{Argv: argv, Initialize: init, Tools: tools}, nil
+	return &cache{Argv: argv, Exe: exe, ExeMtime: mtime, ExeSize: size, Initialize: init, Tools: tools}, nil
 }
 
 func call(w io.Writer, r *bufio.Reader, method string, params any) (json.RawMessage, error) {
