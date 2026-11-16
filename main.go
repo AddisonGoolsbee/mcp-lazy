@@ -41,17 +41,18 @@ func fatal(format string, a ...any) {
 
 func main() {
 	cachePath := flag.String("cache", "", "cache file")
+	refresh := flag.Bool("refresh", false, "rebuild the cache and exit")
 	flag.Parse()
 	argv := flag.Args()
 	if *cachePath == "" || len(argv) == 0 {
-		fatal("usage: mcp-lazy --cache <file> -- <cmd> [args...]")
+		fatal("usage: mcp-lazy --cache <file> [--refresh] -- <cmd> [args...]")
 	}
 	exe, mtime, size, err := identify(argv[0])
 	if err != nil {
 		fatal("%v", err)
 	}
 	c, err := load(*cachePath)
-	if err != nil || !c.matches(argv, exe, mtime, size) {
+	if *refresh || err != nil || !c.matches(argv, exe, mtime, size) {
 		c, err = build(argv, exe, mtime, size)
 		if err != nil {
 			fatal("building cache: %v", err)
@@ -59,6 +60,9 @@ func main() {
 		if err := save(*cachePath, c); err != nil {
 			fatal("saving cache: %v", err)
 		}
+	}
+	if *refresh {
+		return
 	}
 	serve(c)
 }
