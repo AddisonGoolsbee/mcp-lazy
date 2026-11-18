@@ -137,6 +137,21 @@ func build(argv []string, exe string, mtime, size int64) (*cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	var ir struct {
+		ProtocolVersion string                     `json:"protocolVersion"`
+		Capabilities    map[string]json.RawMessage `json:"capabilities"`
+	}
+	if err := json.Unmarshal(init, &ir); err != nil {
+		return nil, err
+	}
+	if ir.ProtocolVersion != protocolVersion {
+		return nil, fmt.Errorf("server answered protocol %q, want %q", ir.ProtocolVersion, protocolVersion)
+	}
+	for k := range ir.Capabilities {
+		if k != "tools" {
+			return nil, fmt.Errorf("server has capability %q, only tools can be served from cache", k)
+		}
+	}
 	if err := write(in, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
 		return nil, err
 	}
