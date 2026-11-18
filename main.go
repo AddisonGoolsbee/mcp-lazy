@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -158,6 +159,15 @@ func build(argv []string, exe string, mtime, size int64) (*cache, error) {
 	tools, err := call(in, r, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
+	}
+	var tr struct {
+		NextCursor string `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(tools, &tr); err != nil {
+		return nil, err
+	}
+	if tr.NextCursor != "" {
+		return nil, errors.New("paginated tools/list is not supported")
 	}
 	return &cache{Argv: argv, Exe: exe, ExeMtime: mtime, ExeSize: size, Initialize: init, Tools: tools}, nil
 }
