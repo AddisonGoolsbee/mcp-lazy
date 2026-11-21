@@ -230,6 +230,7 @@ func serve(c *cache) {
 	out := &output{w: os.Stdout}
 	in := bufio.NewReader(os.Stdin)
 	var initMsg map[string]any
+	initialized := false
 	for {
 		line, err := in.ReadBytes('\n')
 		if len(bytes.TrimSpace(line)) > 0 {
@@ -241,14 +242,16 @@ func serve(c *cache) {
 			case m.Method == "initialize":
 				json.Unmarshal(line, &initMsg)
 				out.reply(m.ID, c.Initialize)
+			case m.Method == "notifications/initialized":
+				initialized = true
 			case m.Method == "tools/list":
 				out.reply(m.ID, c.Tools)
 			case m.Method == "ping":
 				out.reply(m.ID, json.RawMessage(`{}`))
 			case m.ID == nil:
 			default:
-				if initMsg == nil {
-					fatal("%q arrived before initialize", m.Method)
+				if initMsg == nil || !initialized {
+					fatal("%q arrived before the handshake finished", m.Method)
 				}
 				proxy(c, out, in, initMsg, line)
 				return
