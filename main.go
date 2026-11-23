@@ -310,5 +310,11 @@ func proxy(c *cache, out *output, in *bufio.Reader, initMsg map[string]any, firs
 		cin.Close()
 	}()
 	<-done
-	cmd.Wait()
+	if err := cmd.Wait(); err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.ExitCode())
+		}
+		fatal("%v", err)
+	}
 }
