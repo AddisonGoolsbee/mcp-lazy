@@ -11,11 +11,7 @@ mcp-lazy sits between the client and the server. It answers `initialize` and `to
 Needs Go 1.27.1 or newer (see go.mod).
 
 ```sh
-git clone https://github.com/AddisonGoolsbee/mcp-lazy
-cd mcp-lazy
-go install        # puts mcp-lazy in $(go env GOPATH)/bin
-# or
-go build          # builds ./mcp-lazy, copy it wherever you want
+go install github.com/AddisonGoolsbee/mcp-lazy@latest   # puts mcp-lazy in $(go env GOPATH)/bin
 ```
 
 ## Usage
