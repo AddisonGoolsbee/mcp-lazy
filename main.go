@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 const protocolVersion = "2025-06-18"
@@ -43,10 +44,11 @@ func fatal(format string, a ...any) {
 func main() {
 	cachePath := flag.String("cache", "", "cache file")
 	refresh := flag.Bool("refresh", false, "rebuild the cache and exit")
+	idle := flag.Duration("idle", 0, "stop the server after this long with nothing pending (0: keep it running)")
 	flag.Parse()
 	argv := flag.Args()
 	if *cachePath == "" || len(argv) == 0 {
-		fatal("usage: mcp-lazy --cache <file> [--refresh] -- <cmd> [args...]")
+		fatal("usage: mcp-lazy --cache <file> [--refresh] [--idle <duration>] -- <cmd> [args...]")
 	}
 	exe, mtime, size, err := identify(argv[0])
 	if err != nil {
@@ -65,7 +67,7 @@ func main() {
 	if *refresh {
 		return
 	}
-	serve(c)
+	serve(c, *idle)
 }
 
 func identify(name string) (string, int64, int64, error) {
@@ -226,45 +228,111 @@ func (o *output) reply(id json.RawMessage, result json.RawMessage) {
 	o.line(append(b, '\n'))
 }
 
-func serve(c *cache) {
-	out := &output{w: os.Stdout}
-	in := bufio.NewReader(os.Stdin)
-	var initMsg map[string]any
+// A session answers initialize, tools/list and ping from the cache and runs the real server only while it is needed:
+// it starts on the first other request and, with an idle limit, stops once nothing is pending and nothing has
+// happened for that long. The next request starts it again with the client's original handshake.
+type session struct {
+	c       *cache
+	out     *output
+	idle    time.Duration
+	initMsg map[string]any
+	died    chan int
+
+	mu      sync.Mutex
+	srv     *server
+	pending map[string]bool
+	last    time.Time
+}
+
+type server struct {
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	stopping bool
+}
+
+func serve(c *cache, idle time.Duration) {
+	s := &session{c: c, out: &output{w: os.Stdout}, idle: idle, died: make(chan int, 1), pending: map[string]bool{}}
+	lines := make(chan []byte)
+	go func() {
+		in := bufio.NewReader(os.Stdin)
+		for {
+			line, err := in.ReadBytes('\n')
+			if len(bytes.TrimSpace(line)) > 0 {
+				lines <- line
+			}
+			if err != nil {
+				close(lines)
+				return
+			}
+		}
+	}()
+	var tick <-chan time.Time
+	if idle > 0 {
+		tick = time.NewTicker(min(idle/4, 15*time.Second)).C
+	}
 	initialized := false
 	for {
-		line, err := in.ReadBytes('\n')
-		if len(bytes.TrimSpace(line)) > 0 {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				s.stop()
+				return
+			}
 			var m message
 			if json.Unmarshal(line, &m) != nil {
 				fatal("unparseable message: %s", line)
 			}
 			switch {
 			case m.Method == "initialize":
-				json.Unmarshal(line, &initMsg)
-				out.reply(m.ID, c.Initialize)
+				json.Unmarshal(line, &s.initMsg)
+				s.out.reply(m.ID, c.Initialize)
 			case m.Method == "notifications/initialized":
 				initialized = true
 			case m.Method == "tools/list":
-				out.reply(m.ID, c.Tools)
+				s.out.reply(m.ID, c.Tools)
 			case m.Method == "ping":
-				out.reply(m.ID, json.RawMessage(`{}`))
-			case m.ID == nil:
+				s.out.reply(m.ID, json.RawMessage(`{}`))
+			case m.ID == nil || m.Method == "":
+				s.forward(line, nil)
 			default:
-				if initMsg == nil || !initialized {
+				if s.initMsg == nil || !initialized {
 					fatal("%q arrived before the handshake finished", m.Method)
 				}
-				proxy(c, out, in, initMsg, line)
-				return
+				s.forward(line, m.ID)
 			}
-		}
-		if err != nil {
-			return
+		case <-tick:
+			s.stopIfIdle()
+		case code := <-s.died:
+			os.Exit(code)
 		}
 	}
 }
 
-func proxy(c *cache, out *output, in *bufio.Reader, initMsg map[string]any, first []byte) {
-	cmd := exec.Command(c.Argv[0], c.Argv[1:]...)
+// forward sends a client line to the server. A request (id set) starts the server when it isn't running; a
+// notification or a reply to the server is dropped when no server is running to receive it.
+func (s *session) forward(line []byte, id json.RawMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv == nil {
+		if id == nil {
+			return
+		}
+		s.srv = s.start()
+	}
+	if id != nil {
+		s.pending[string(id)] = true
+	}
+	s.last = time.Now()
+	if !bytes.HasSuffix(line, []byte("\n")) {
+		line = append(line, '\n')
+	}
+	if _, err := s.srv.in.Write(line); err != nil {
+		fatal("%v", err)
+	}
+}
+
+func (s *session) start() *server {
+	cmd := exec.Command(s.c.Argv[0], s.c.Argv[1:]...)
 	cmd.Stderr = os.Stderr
 	cin, err := cmd.StdinPipe()
 	if err != nil {
@@ -278,7 +346,7 @@ func proxy(c *cache, out *output, in *bufio.Reader, initMsg map[string]any, firs
 		fatal("starting server: %v", err)
 	}
 	r := bufio.NewReader(cout)
-	params, _ := initMsg["params"].(map[string]any)
+	params, _ := s.initMsg["params"].(map[string]any)
 	params["protocolVersion"] = protocolVersion
 	if _, err := call(cin, r, "initialize", params); err != nil {
 		fatal("server handshake: %v", err)
@@ -286,35 +354,71 @@ func proxy(c *cache, out *output, in *bufio.Reader, initMsg map[string]any, firs
 	if err := write(cin, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
 		fatal("%v", err)
 	}
-	done := make(chan struct{})
-	go func() {
-		for {
-			line, err := r.ReadBytes('\n')
-			if len(line) > 0 {
-				out.line(line)
+	srv := &server{cmd: cmd, in: cin}
+	go s.relay(srv, r)
+	return srv
+}
+
+// relay copies the server's output to the client, clearing each request it answers. If the server exits on its own,
+// mcp-lazy exits with its code, as the client would see a server that died.
+func (s *session) relay(srv *server, r *bufio.Reader) {
+	for {
+		line, err := r.ReadBytes('\n')
+		if len(line) > 0 {
+			var m message
+			if json.Unmarshal(line, &m) == nil && m.Method == "" && m.ID != nil {
+				s.mu.Lock()
+				delete(s.pending, string(m.ID))
+				s.last = time.Now()
+				s.mu.Unlock()
 			}
-			if err != nil {
-				close(done)
-				return
-			}
+			s.out.line(line)
 		}
-	}()
-	if !bytes.HasSuffix(first, []byte("\n")) {
-		first = append(first, '\n')
+		if err != nil {
+			break
+		}
 	}
-	if _, err := cin.Write(first); err != nil {
+	err := srv.cmd.Wait()
+	s.mu.Lock()
+	stopping := srv.stopping
+	s.mu.Unlock()
+	if stopping {
+		return
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		s.died <- ee.ExitCode()
+		return
+	}
+	if err != nil {
 		fatal("%v", err)
 	}
-	go func() {
-		io.Copy(cin, in)
-		cin.Close()
-	}()
-	<-done
-	if err := cmd.Wait(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			os.Exit(ee.ExitCode())
-		}
-		fatal("%v", err)
+	s.died <- 0
+}
+
+func (s *session) stopIfIdle() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != nil && len(s.pending) == 0 && time.Since(s.last) >= s.idle {
+		s.stopLocked()
 	}
+}
+
+func (s *session) stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.srv != nil {
+		s.stopLocked()
+	}
+}
+
+// stopLocked closes the server's stdin, which is how MCP asks a stdio server to exit, and kills it if it hasn't
+// after five seconds.
+func (s *session) stopLocked() {
+	srv := s.srv
+	s.srv = nil
+	srv.stopping = true
+	srv.in.Close()
+	proc := srv.cmd.Process
+	time.AfterFunc(5*time.Second, func() { proc.Kill() })
 }
